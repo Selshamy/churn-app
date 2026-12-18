@@ -1,385 +1,479 @@
+"""Telecom Customer Analysis and Churn Prediction - Streamlit GUI.
+
+Run with:  streamlit run app.py
+Expects customers.csv in the same folder (or upload it from the sidebar).
+"""
+
+from pathlib import Path
+
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
 import seaborn as sns
 import streamlit as st
-from sklearn.model_selection import train_test_split
-from sklearn.linear_model import LogisticRegression, LinearRegression
-from sklearn.tree import DecisionTreeClassifier
+from sklearn.linear_model import LinearRegression, LogisticRegression
 from sklearn.metrics import (
-    accuracy_score,
-    precision_score,
-    recall_score,
-    f1_score,
-    confusion_matrix,
     ConfusionMatrixDisplay,
+    accuracy_score,
+    confusion_matrix,
+    f1_score,
+    precision_score,
     r2_score,
+    recall_score,
 )
+from sklearn.model_selection import train_test_split
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.tree import DecisionTreeClassifier
 
-st.set_page_config(
-    page_title="Telecom Customer Churn & Analysis GUI",
-    page_icon="📡",
-    layout="wide",
-)
+st.set_page_config(page_title="Telecom churn analysis", page_icon="📶", layout="wide")
 
-sns.set_theme(style="whitegrid")
+DEFAULT_PATH = Path(__file__).parent / "customers.csv"
+REQUIRED = [
+    "customer_id", "age", "gender", "governorate", "tenure_months",
+    "contract_type", "plan", "payment_method", "data_usage_gb",
+    "voice_minutes", "sms_count", "support_calls", "late_payments",
+    "monthly_bill_egp", "churn",
+]
+STAY, LEAVE = "#0F766E", "#E4572E"
+sns.set_theme(style="whitegrid", context="notebook")
 
-
-@st.cache_data
-def load_raw_data(csv_path: str) -> pd.DataFrame:
-    return pd.read_csv(csv_path)
-
-
-def clean_data(df: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
-    raw_rows, raw_cols = df.shape
-    dup_count = int(df.duplicated().sum())
-    missing_before = df.isnull().sum().to_dict()
-
-    df_clean = df.drop_duplicates().copy()
-    if "age" in df_clean.columns:
-        df_clean["age"] = df_clean["age"].fillna(df_clean["age"].median())
-    if "monthly_bill_egp" in df_clean.columns:
-        df_clean["monthly_bill_egp"] = df_clean["monthly_bill_egp"].fillna(
-            df_clean["monthly_bill_egp"].median()
-        )
-    if "contract_type" in df_clean.columns and not df_clean["contract_type"].dropna().empty:
-        df_clean["contract_type"] = df_clean["contract_type"].fillna(
-            df_clean["contract_type"].mode()[0]
-        )
-
-    for col in df_clean.select_dtypes(include=[np.number]).columns:
-        if df_clean[col].isnull().any():
-            df_clean[col] = df_clean[col].fillna(df_clean[col].median())
-
-    for col in df_clean.select_dtypes(exclude=[np.number]).columns:
-        if df_clean[col].isnull().any() and not df_clean[col].dropna().empty:
-            df_clean[col] = df_clean[col].fillna(df_clean[col].mode()[0])
-
-    summary = {
-        "raw_rows": raw_rows,
-        "raw_cols": raw_cols,
-        "dup_count": dup_count,
-        "clean_rows": int(df_clean.shape[0]),
-        "clean_cols": int(df_clean.shape[1]),
-        "missing_before": missing_before,
-        "missing_after": int(df_clean.isnull().sum().sum()),
-    }
-    return df_clean, summary
+PAGES = [
+    "Part 1: Data preparation",
+    "Part 2: Exploration",
+    "Part 3: Model comparison",
+    "Part 4: Results and advice",
+    "Try a customer",
+    "Extension: Monthly bill",
+]
 
 
-@st.cache_data
-def train_churn_models(df_clean: pd.DataFrame, random_state: int = 42):
-    y = (df_clean["churn"].astype(str).str.strip().str.lower().isin(["yes", "1", "true"])).astype(int)
-    drop_cols = [c for c in ["churn", "customer_id", "tenure_group"] if c in df_clean.columns]
-    X_raw = df_clean.drop(columns=drop_cols)
-    X = pd.get_dummies(X_raw, drop_first=True)
+# ---------------------------------------------------------------- data
+def load_raw():
+    uploaded = st.sidebar.file_uploader("Use a different customers.csv", type="csv")
+    if uploaded is not None:
+        return pd.read_csv(uploaded), uploaded.name
+    if DEFAULT_PATH.exists():
+        return pd.read_csv(DEFAULT_PATH), DEFAULT_PATH.name
+    return None, None
 
+
+def churn_to_binary(s: pd.Series) -> pd.Series:
+    if s.dtype == bool:
+        return s.astype(int)
+    if pd.api.types.is_numeric_dtype(s):
+        return (s > 0).astype(int)
+    words = {"yes": 1, "y": 1, "true": 1, "1": 1, "churned": 1, "left": 1,
+             "no": 0, "n": 0, "false": 0, "0": 0, "stayed": 0, "retained": 0}
+    return s.astype(str).str.strip().str.lower().map(words)
+
+
+@st.cache_data(show_spinner=False)
+def prepare(raw: pd.DataFrame):
+    """Clean the data and return (clean_df, list of plain-language steps)."""
+    df = raw.copy()
+    steps = []
+
+    dups = int(df.duplicated().sum())
+    df = df.drop_duplicates()
+    steps.append(f"Removed {dups} duplicate row(s)." if dups else "No duplicate rows found.")
+
+    df["churn"] = churn_to_binary(df["churn"])
+    bad = int(df["churn"].isna().sum())
+    if bad:
+        df = df.dropna(subset=["churn"])
+        steps.append(f"Dropped {bad} row(s) where churn was missing or unreadable.")
+    df["churn"] = df["churn"].astype(int)
+    steps.append("Converted churn to 0 (stayed) and 1 (left).")
+
+    num_cols = [c for c in df.select_dtypes("number").columns if c != "churn"]
+    cat_cols = [c for c in df.columns if c not in num_cols + ["churn"]]
+    filled = []
+    for c in num_cols:
+        n = int(df[c].isna().sum())
+        if n:
+            df[c] = df[c].fillna(df[c].median())
+            filled.append(f"{c} ({n}, median)")
+    for c in cat_cols:
+        n = int(df[c].isna().sum())
+        if n:
+            df[c] = df[c].fillna(df[c].mode().iloc[0])
+            filled.append(f"{c} ({n}, most frequent value)")
+    steps.append(
+        "Filled missing values: " + ", ".join(filled) + "." if filled else "No missing values to fill."
+    )
+    return df.reset_index(drop=True), steps
+
+
+def add_tenure_group(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    out["tenure_group"] = pd.cut(
+        out["tenure_months"],
+        bins=[-np.inf, 12, 24, 48, np.inf],
+        labels=["0-12 months", "13-24 months", "25-48 months", "49+ months"],
+    )
+    return out
+
+
+# ---------------------------------------------------------------- models
+@st.cache_resource(show_spinner="Training both models...")
+def train(df: pd.DataFrame, tree_depth: int):
+    X = pd.get_dummies(df.drop(columns=["churn", "customer_id"]), drop_first=True).astype(float)
+    y = df["churn"]
     X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=0.20, random_state=random_state, stratify=y
+        X, y, test_size=0.2, random_state=42
     )
-
-    log_reg = LogisticRegression(max_iter=1000, random_state=random_state)
-    log_reg.fit(X_train, y_train)
-    y_pred_lr = log_reg.predict(X_test)
-
-    dt_clf = DecisionTreeClassifier(max_depth=5, random_state=random_state)
-    dt_clf.fit(X_train, y_train)
-    y_pred_dt = dt_clf.predict(X_test)
-
-    comp_df = pd.DataFrame(
-        [
-            {
-                "Model": "Logistic Regression",
-                "Accuracy": round(float(accuracy_score(y_test, y_pred_lr)), 4),
-                "Precision": round(float(precision_score(y_test, y_pred_lr, zero_division=0)), 4),
-                "Recall": round(float(recall_score(y_test, y_pred_lr, zero_division=0)), 4),
-                "F1-Score": round(float(f1_score(y_test, y_pred_lr, zero_division=0)), 4),
-            },
-            {
-                "Model": "Decision Tree Classifier",
-                "Accuracy": round(float(accuracy_score(y_test, y_pred_dt)), 4),
-                "Precision": round(float(precision_score(y_test, y_pred_dt, zero_division=0)), 4),
-                "Recall": round(float(recall_score(y_test, y_pred_dt, zero_division=0)), 4),
-                "F1-Score": round(float(f1_score(y_test, y_pred_dt, zero_division=0)), 4),
-            },
-        ]
-    )
-
-    lr_imp = pd.Series(np.abs(log_reg.coef_[0]), index=X.columns).sort_values(ascending=False)
-    dt_imp = pd.Series(dt_clf.feature_importances_, index=X.columns).sort_values(ascending=False)
-
+    models = {
+        "Logistic Regression": make_pipeline(
+            StandardScaler(), LogisticRegression(max_iter=1000, random_state=42)
+        ),
+        "Decision Tree": DecisionTreeClassifier(max_depth=tree_depth, random_state=42),
+    }
+    rows, preds, importance = [], {}, {}
+    for name, model in models.items():
+        model.fit(X_train, y_train)
+        p = model.predict(X_test)
+        preds[name] = p
+        rows.append({
+            "Model": name,
+            "Accuracy": accuracy_score(y_test, p),
+            "Precision": precision_score(y_test, p, zero_division=0),
+            "Recall": recall_score(y_test, p, zero_division=0),
+            "F1-score": f1_score(y_test, p, zero_division=0),
+        })
+    importance["Logistic Regression"] = pd.Series(
+        np.abs(models["Logistic Regression"][-1].coef_[0]), index=X.columns
+    ).sort_values(ascending=False)
+    importance["Decision Tree"] = pd.Series(
+        models["Decision Tree"].feature_importances_, index=X.columns
+    ).sort_values(ascending=False)
+    metrics = pd.DataFrame(rows).set_index("Model")
     return {
-        "X": X,
-        "X_train": X_train,
-        "X_test": X_test,
-        "y_test": y_test,
-        "y_pred_lr": y_pred_lr,
-        "y_pred_dt": y_pred_dt,
-        "comp_df": comp_df,
-        "log_reg": log_reg,
-        "dt_clf": dt_clf,
-        "lr_imp": lr_imp,
-        "dt_imp": dt_imp,
+        "models": models, "metrics": metrics, "preds": preds, "importance": importance,
+        "X": X, "y": y, "y_test": y_test, "best": metrics["F1-score"].idxmax(),
+        "columns": list(X.columns),
     }
 
 
-st.title("📡 Telecom Customer Analysis & Churn Prediction")
-st.caption("Interactive Streamlit Capstone Application — Parts 1–4 & Optional Monthly Bill Extension (`random_state=42`)")
+# ---------------------------------------------------------------- helpers
+def show(fig):
+    st.pyplot(fig)
+    plt.close(fig)
 
-with st.sidebar:
-    st.header("Dataset & Controls")
-    uploaded_file = st.file_uploader("Upload customers.csv (optional)", type=["csv"])
-    default_path = "customers.csv"
-    if uploaded_file is not None:
-        raw_df = pd.read_csv(uploaded_file)
-    else:
-        raw_df = load_raw_data(default_path)
 
-    df_clean, prep_summary = clean_data(raw_df)
+def churn_rate_by(df: pd.DataFrame, col: str) -> pd.Series:
+    return (df.groupby(col, observed=True)["churn"].mean() * 100).sort_values(ascending=False)
 
-    st.markdown("---")
-    st.subheader("Exploratory Filters")
-    if "contract_type" in df_clean.columns:
-        contracts = sorted(df_clean["contract_type"].dropna().unique().tolist())
-        selected_contracts = st.multiselect("Contract Type", contracts, default=contracts)
-    else:
-        selected_contracts = None
 
-    if "governorate" in df_clean.columns:
-        govs = sorted(df_clean["governorate"].dropna().unique().tolist())
-        selected_govs = st.multiselect("Governorate", govs, default=govs)
-    else:
-        selected_govs = None
+def rate_chart(rates: pd.Series, title: str, xlabel: str):
+    fig, ax = plt.subplots(figsize=(6, 3.8))
+    sns.barplot(x=rates.index.astype(str), y=rates.values, color=LEAVE, ax=ax)
+    ax.set(title=title, xlabel=xlabel, ylabel="Churn rate (%)")
+    for i, v in enumerate(rates.values):
+        ax.text(i, v, f"{v:.1f}%", ha="center", va="bottom", fontsize=9)
+    ax.margins(y=0.15)
+    fig.tight_layout()
+    return fig
 
-filtered_df = df_clean.copy()
-if selected_contracts:
-    filtered_df = filtered_df[filtered_df["contract_type"].isin(selected_contracts)]
-if selected_govs:
-    filtered_df = filtered_df[filtered_df["governorate"].isin(selected_govs)]
 
-if filtered_df.empty:
-    st.warning("No rows match the selected sidebar filters. Showing full cleaned dataset instead.")
-    filtered_df = df_clean.copy()
+# ---------------------------------------------------------------- pages
+def page_data(raw, clean, steps):
+    st.header("Understand and prepare the data")
+    st.subheader("First five rows")
+    st.dataframe(raw.head())
 
-tab1, tab2, tab3, tab4, tab5 = st.tabs(
-    [
-        "1. Data Preparation",
-        "2. Exploratory Analysis",
-        "3. Churn Models",
-        "4. Results & Recommendations",
-        "Optional: Bill Regression",
-    ]
-)
-
-# --- TAB 1: Data Preparation ---
-with tab1:
-    st.header("Part 1 — Understand and Prepare the Data")
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Raw Rows", prep_summary["raw_rows"])
-    c2.metric("Columns", prep_summary["raw_cols"])
-    c3.metric("Duplicates Removed", prep_summary["dup_count"])
-    c4.metric("Clean Rows", prep_summary["clean_rows"])
-
-    st.subheader("1.1 First Five Rows of Raw Dataset")
-    st.dataframe(raw_df.head(5), use_container_width=True)
-
-    st.subheader("1.2 Data Types & Missing Values Before Cleaning")
-    info_df = pd.DataFrame(
-        {
-            "Data Type": raw_df.dtypes.astype(str),
-            "Missing Before": raw_df.isnull().sum(),
-        }
-    )
-    st.dataframe(info_df, use_container_width=True)
-
-    st.subheader("1.3 & 1.4 Cleaning Steps & Feature Separation")
-    st.markdown(
-        "- **Duplicates & Missing Values:** Removed exact duplicate rows and imputed missing numeric values (`age`, `monthly_bill_egp`) using the **median** and missing categorical values (`contract_type`) using the **mode**.\n"
-        "- **Target & Feature Exclusion:** Separated `churn` as the prediction target and excluded `customer_id` from input features `X`."
-    )
-    st.info(f"Remaining missing values after cleaning: **{prep_summary['missing_after']}**")
-
-# --- TAB 2: Exploratory Data Analysis ---
-with tab2:
-    st.header("Part 2 — Explore the Data")
-    churn_series = filtered_df["churn"].astype(str).str.strip().str.lower().isin(["yes", "1", "true"])
-    churn_rate = float(churn_series.mean() * 100)
-
-    m1, m2, m3 = st.columns(3)
-    m1.metric("Overall Churn Rate", f"{churn_rate:.2f}%")
-    m2.metric("Customers in View", len(filtered_df))
-    m3.metric(
-        "Average Monthly Bill (EGP)",
-        f"{filtered_df['monthly_bill_egp'].mean():.2f}" if "monthly_bill_egp" in filtered_df.columns else "N/A",
+    st.subheader("Size, data types, missing values and duplicates")
+    a, b, c = st.columns(3)
+    a.metric("Rows", f"{raw.shape[0]:,}")
+    b.metric("Columns", raw.shape[1])
+    c.metric("Duplicate rows", int(raw.duplicated().sum()))
+    st.dataframe(
+        pd.DataFrame({
+            "column": raw.columns,
+            "data type": raw.dtypes.astype(str).values,
+            "missing values": raw.isna().sum().values,
+        }),
+        hide_index=True,
     )
 
-    col_a, col_b = st.columns(2)
+    st.subheader("What was done")
+    for s in steps:
+        st.markdown(f"- {s}")
+    st.caption(f"Clean dataset: {clean.shape[0]:,} rows, {clean.shape[1]} columns.")
 
-    with col_a:
-        fig1, ax1 = plt.subplots(figsize=(6.5, 4))
-        order = ["Month-to-Month", "One Year", "Two Year"]
-        present_order = [c for c in order if c in filtered_df["contract_type"].unique()]
-        sns.countplot(
-            data=filtered_df,
-            x="contract_type",
-            order=present_order if present_order else None,
-            palette="Blues_d",
-            ax=ax1,
+    st.subheader("Target and input features")
+    features = [c for c in clean.columns if c not in ("churn", "customer_id")]
+    st.markdown("**Target (y):** `churn`")
+    st.markdown("**Inputs (X):** " + ", ".join(f"`{c}`" for c in features))
+    st.caption("customer_id is removed from the inputs because it only identifies a customer.")
+
+
+def page_explore(df):
+    st.header("Explore the data")
+    rate = df["churn"].mean() * 100
+    a, b, c = st.columns(3)
+    a.metric("Churn rate", f"{rate:.1f}%")
+    b.metric("Customers who left", f"{int(df['churn'].sum()):,}")
+    c.metric("Customers who stayed", f"{int((1 - df['churn']).sum()):,}")
+    st.write(f"Out of {len(df):,} customers, **{rate:.1f}%** have left.")
+
+    d = add_tenure_group(df)
+    left, right = st.columns(2)
+
+    with left:
+        counts = d["contract_type"].value_counts()
+        fig, ax = plt.subplots(figsize=(6, 3.8))
+        sns.barplot(x=counts.index, y=counts.values, color=STAY, ax=ax)
+        ax.set(title="Customers by contract type", xlabel="Contract type", ylabel="Customers")
+        fig.tight_layout()
+        show(fig)
+        top = counts.idxmax()
+        st.caption(
+            f"Most customers are on a {top} contract ({counts.max() / counts.sum() * 100:.0f}% of all customers)."
         )
-        ax1.set_title("Number of Customers by Contract Type")
-        ax1.set_xlabel("Contract Type")
-        ax1.set_ylabel("Number of Customers")
-        plt.tight_layout()
-        st.pyplot(fig1)
-        plt.close(fig1)
-        st.caption("Month-to-Month contracts make up the largest share of customers compared to One-Year and Two-Year plans.")
 
-    with col_b:
-        fig2, ax2 = plt.subplots(figsize=(6.5, 4))
-        churn_by_contract = (
-            filtered_df.assign(churn_num=churn_series.astype(float))
-            .groupby("contract_type")["churn_num"]
-            .mean()
-            * 100
+    with right:
+        by_contract = churn_rate_by(d, "contract_type")
+        show(rate_chart(by_contract, "Churn rate by contract type", "Contract type"))
+        st.caption(
+            f"{by_contract.index[0]} contracts churn the most ({by_contract.iloc[0]:.1f}%), "
+            f"and {by_contract.index[-1]} contracts the least ({by_contract.iloc[-1]:.1f}%)."
         )
-        if present_order:
-            churn_by_contract = churn_by_contract.reindex(present_order)
-        sns.barplot(x=churn_by_contract.index, y=churn_by_contract.values, palette="Reds_d", ax=ax2)
-        ax2.set_title("Churn Rate (%) by Contract Type")
-        ax2.set_xlabel("Contract Type")
-        ax2.set_ylabel("Churn Rate (%)")
-        plt.tight_layout()
-        st.pyplot(fig2)
-        plt.close(fig2)
-        st.caption("Month-to-Month subscribers churn at a substantially higher rate than customers on annual or two-year contracts.")
 
-    col_c, col_d = st.columns(2)
-
-    with col_c:
-        bins = [0, 12, 24, 36, 60]
-        labels = ["0-12 Months", "13-24 Months", "25-36 Months", "37-60 Months"]
-        tenure_grouped = pd.cut(filtered_df["tenure_months"], bins=bins, labels=labels, include_lowest=True)
-        churn_by_tenure = (
-            filtered_df.assign(churn_num=churn_series.astype(float), tenure_group=tenure_grouped)
-            .groupby("tenure_group", observed=False)["churn_num"]
-            .mean()
-            * 100
+    with left:
+        by_tenure = d.groupby("tenure_group", observed=True)["churn"].mean() * 100
+        show(rate_chart(by_tenure, "Churn rate by tenure group", "Tenure group"))
+        st.caption(
+            f"Churn is highest in the {by_tenure.idxmax()} group ({by_tenure.max():.1f}%) "
+            f"and lowest in the {by_tenure.idxmin()} group ({by_tenure.min():.1f}%)."
         )
-        fig3, ax3 = plt.subplots(figsize=(6.5, 4))
-        sns.barplot(x=churn_by_tenure.index.astype(str), y=churn_by_tenure.values, palette="Purples_d", ax=ax3)
-        ax3.set_title("Churn Rate (%) by Tenure Group")
-        ax3.set_xlabel("Tenure Group")
-        ax3.set_ylabel("Churn Rate (%)")
-        plt.tight_layout()
-        st.pyplot(fig3)
-        plt.close(fig3)
-        st.caption("Newer customers in their first 12 months show higher churn than longer-tenured subscribers.")
 
-    with col_d:
-        fig4, ax4 = plt.subplots(figsize=(6.5, 4))
-        sns.histplot(data=filtered_df, x="monthly_bill_egp", bins=30, kde=True, color="teal", ax=ax4)
-        ax4.set_title("Distribution of Monthly Bills (EGP)")
-        ax4.set_xlabel("Monthly Bill (EGP)")
-        ax4.set_ylabel("Number of Customers")
-        plt.tight_layout()
-        st.pyplot(fig4)
-        plt.close(fig4)
-        st.caption("Monthly bills cluster across usage tiers, reflecting differences across customer service plans.")
+    with right:
+        fig, ax = plt.subplots(figsize=(6, 3.8))
+        sns.histplot(d["monthly_bill_egp"], bins=30, kde=True, color=STAY, ax=ax)
+        ax.set(title="Distribution of monthly bills", xlabel="Monthly bill (EGP)", ylabel="Customers")
+        fig.tight_layout()
+        show(fig)
+        st.caption(
+            f"Bills range from {d['monthly_bill_egp'].min():,.0f} to {d['monthly_bill_egp'].max():,.0f} EGP; "
+            f"the median is {d['monthly_bill_egp'].median():,.0f} EGP."
+        )
 
-# --- TAB 3: Build & Compare Models ---
-with tab3:
-    st.header("Part 3 — Build a Churn Prediction Model")
-    st.markdown(
-        "Target `churn` is encoded as `0` / `1`, categorical columns are encoded with `pd.get_dummies(..., drop_first=True)`, "
-        "and the dataset is split **80% training / 20% testing** with `random_state=42` (`customer_id` excluded)."
+    st.subheader("Look at another feature")
+    cats = [c for c in d.select_dtypes(exclude="number").columns if c != "customer_id"]
+    pick = st.selectbox("Churn rate by", cats, index=cats.index("plan") if "plan" in cats else 0)
+    rates = churn_rate_by(d, pick)
+    show(rate_chart(rates, f"Churn rate by {pick}", pick))
+
+
+def page_models(df, res, depth):
+    st.header("Build and compare two models")
+    st.write(
+        "Churn is the target. Categorical columns are encoded with `get_dummies`. "
+        "The data is split 80% training and 20% testing with `random_state=42`."
     )
+    X = res["X"]
+    n_test = len(res["y_test"])
+    a, b, c = st.columns(3)
+    a.metric("Training rows", f"{len(X) - n_test:,}")
+    b.metric("Testing rows", f"{n_test:,}")
+    c.metric("Input columns after encoding", X.shape[1])
 
-    model_bundle = train_churn_models(df_clean, random_state=42)
-    st.subheader("3.5 Model Performance Comparison")
-    st.dataframe(model_bundle["comp_df"], use_container_width=True, hide_index=True)
+    st.subheader("Results on the test set")
+    m = res["metrics"]
+    st.dataframe(
+        m.style.format("{:.3f}").highlight_max(axis=0, color="#CDEBE7"),
+    )
+    best = res["best"]
+    st.success(f"Best model by F1-score: **{best}** ({m.loc[best, 'F1-score']:.3f}).")
 
-# --- TAB 4: Results & Recommendations ---
-with tab4:
-    st.header("Part 4 — Understand and Communicate the Results")
-    model_bundle = train_churn_models(df_clean, random_state=42)
-    comp_df = model_bundle["comp_df"]
-
-    lr_f1 = float(comp_df.loc[comp_df["Model"] == "Logistic Regression", "F1-Score"].iloc[0])
-    dt_f1 = float(comp_df.loc[comp_df["Model"] == "Decision Tree Classifier", "F1-Score"].iloc[0])
-
-    if lr_f1 >= dt_f1:
-        best_name = "Logistic Regression"
-        best_preds = model_bundle["y_pred_lr"]
-        top_feats = model_bundle["lr_imp"].head(3)
-    else:
-        best_name = "Decision Tree Classifier"
-        best_preds = model_bundle["y_pred_dt"]
-        top_feats = model_bundle["dt_imp"].head(3)
-
-    left_col, right_col = st.columns([1, 1.2])
-
-    with left_col:
-        st.subheader(f"4.1 Confusion Matrix — {best_name}")
-        cm = confusion_matrix(model_bundle["y_test"], best_preds)
-        fig_cm, ax_cm = plt.subplots(figsize=(5.2, 4.2))
-        disp = ConfusionMatrixDisplay(confusion_matrix=cm, display_labels=["Stayed (0)", "Churned (1)"])
-        disp.plot(ax=ax_cm, cmap="Blues", colorbar=False)
-        ax_cm.set_title(f"Confusion Matrix — {best_name}")
-        plt.tight_layout()
-        st.pyplot(fig_cm)
-        plt.close(fig_cm)
-
-    with right_col:
-        st.subheader("4.2 Correct vs. Incorrect Predictions (Plain Language)")
+    with st.expander("What the four measures mean"):
         st.markdown(
-            "- **Correct Predictions:** True Positives correctly flag customers who will leave so the company can offer retention support in time; True Negatives correctly identify customers who will stay without spending retention budget unnecessarily.\n"
-            "- **Incorrect Predictions:** False Positives flag loyal customers as likely to churn (wasting retention outreach/discounts), while False Negatives miss at-risk customers who end up churning without intervention."
+            "- **Accuracy:** share of all customers predicted correctly.\n"
+            "- **Precision:** of the customers predicted to leave, the share who really left.\n"
+            "- **Recall:** of the customers who really left, the share the model caught.\n"
+            "- **F1-score:** one number that balances precision and recall."
+        )
+    st.caption(f"Decision tree depth is set to {depth} in the sidebar. Logistic Regression uses scaled inputs.")
+
+    fig, ax = plt.subplots(figsize=(7, 3.6))
+    m.plot(kind="bar", ax=ax, color=["#1F2937", STAY, "#D9A441", LEAVE], rot=0)
+    ax.set(title="Model comparison", xlabel="Model", ylabel="Score", ylim=(0, 1.05))
+    ax.legend(loc="lower right", ncol=4, fontsize=8)
+    fig.tight_layout()
+    show(fig)
+
+
+def risk_facts(df):
+    """Plain-language facts used to write the recommendations."""
+    d = add_tenure_group(df)
+    contract = churn_rate_by(d, "contract_type")
+    tenure = d.groupby("tenure_group", observed=True)["churn"].mean() * 100
+    gaps = {}
+    for col in ("support_calls", "late_payments"):
+        stayed = d.loc[d.churn == 0, col].mean()
+        left = d.loc[d.churn == 1, col].mean()
+        gaps[col] = (left, stayed, left / stayed if stayed else np.inf)
+    worst_col = max(gaps, key=lambda k: gaps[k][2])
+    return contract, tenure, worst_col, gaps[worst_col]
+
+
+def page_results(df, res):
+    st.header("Understand and communicate the results")
+    best = res["best"]
+    st.subheader(f"Confusion matrix: {best}")
+    cm = confusion_matrix(res["y_test"], res["preds"][best])
+    left, right = st.columns([1, 1])
+    with left:
+        fig, ax = plt.subplots(figsize=(4.6, 4))
+        ConfusionMatrixDisplay(cm, display_labels=["Stayed", "Left"]).plot(
+            ax=ax, cmap="Blues", colorbar=False
+        )
+        ax.set(title=f"Confusion matrix ({best})", xlabel="Predicted", ylabel="Actual")
+        fig.tight_layout()
+        show(fig)
+    tn, fp, fn, tp = cm.ravel()
+    with right:
+        st.markdown("**Correct predictions**")
+        st.markdown(
+            f"- {tp} customers who left were flagged as likely to leave. The company can act on them.\n"
+            f"- {tn} customers who stayed were predicted to stay. No effort is wasted on them."
+        )
+        st.markdown("**Incorrect predictions**")
+        st.markdown(
+            f"- {fn} customers who left were missed. These are lost customers the company never saw coming.\n"
+            f"- {fp} customers who stayed were flagged as leaving. The company may spend offers on people who would have stayed."
         )
 
-        st.subheader("4.3 Top Three Important Features")
-        for feat, val in top_feats.items():
-            st.markdown(f"- **`{feat}`** (magnitude: `{val:.4f}`)")
+    st.subheader("Features the model relies on most")
+    imp = res["importance"][best]
+    fig, ax = plt.subplots(figsize=(7, 4))
+    top10 = imp.head(10)[::-1]
+    ax.barh(top10.index, top10.values, color=[STAY if i < 7 else LEAVE for i in range(10)])
+    ax.set(title=f"Top 10 features ({best})", xlabel="Importance", ylabel="Feature")
+    fig.tight_layout()
+    show(fig)
+    st.caption("The three highlighted bars are the most important features.")
 
-    st.subheader("4.4 Practical Customer Retention Recommendations")
+    X, y = res["X"], res["y"]
+    for feat in imp.head(3).index:
+        left_avg = X.loc[y == 1, feat].mean()
+        stay_avg = X.loc[y == 0, feat].mean()
+        direction = "higher" if left_avg > stay_avg else "lower"
+        st.markdown(
+            f"- **`{feat}`**: customers who left average {left_avg:.2f}, customers who stayed average "
+            f"{stay_avg:.2f}. Leaving is linked with {direction} values of this feature. "
+            "For a yes/no column, the average is the share of customers in that group."
+        )
+
+    st.subheader("Recommendations")
+    contract, tenure, col, (left_avg, stay_avg, _) = risk_facts(df)
+    label = col.replace("_", " ")
     st.markdown(
-        "1. **Contract Upgrade Incentives:** Offer discounted monthly rates or bonus data/minutes for Month-to-Month customers who switch to One-Year or Two-Year contracts.\n"
-        "2. **First-Year Onboarding & Check-Ins:** Reach out proactively to customers within their first 12 months with setup tips, plan check-ins, and early loyalty perks.\n"
-        "3. **Support & Billing Friction Reduction:** Follow up after repeat support calls and provide due-date reminders or auto-pay benefits to reduce late payments."
+        f"1. **Move customers to longer contracts.** {contract.index[0]} contracts have the highest churn "
+        f"({contract.iloc[0]:.1f}%) against {contract.iloc[-1]:.1f}% on {contract.index[-1]}. "
+        "Offer a discount or free upgrade to switch.\n"
+        f"2. **Look after new customers.** Churn is {tenure.max():.1f}% for the {tenure.idxmax()} group and "
+        f"{tenure.min():.1f}% for the {tenure.idxmin()} group. Add check-ins and a welcome offer early on.\n"
+        f"3. **Act on {label}.** Customers who left averaged {left_avg:.2f} {label} against {stay_avg:.2f} "
+        "for those who stayed. Reach out after the first signs, such as a repeat complaint or a missed payment."
     )
 
-# --- TAB 5: Optional Extension ---
-with tab5:
-    st.header("Optional Extension — Monthly Bill Prediction")
-    st.markdown("Simple Linear Regression predicting `monthly_bill_egp` from `data_usage_gb` (`80/20` split, `random_state=42`).")
 
-    X_reg = df_clean[["data_usage_gb"]]
-    y_reg = df_clean["monthly_bill_egp"]
-    X_reg_train, X_reg_test, y_reg_train, y_reg_test = train_test_split(
-        X_reg, y_reg, test_size=0.20, random_state=42
+def page_predict(df, res):
+    st.header("Try a customer")
+    st.write("Enter a customer's details to see how likely the model thinks they are to leave.")
+    name = st.radio("Model", list(res["models"]), index=list(res["models"]).index(res["best"]), horizontal=True)
+    feats = df.drop(columns=["customer_id", "churn"])
+    values = {}
+    cols = st.columns(3)
+    for i, c in enumerate(feats.columns):
+        with cols[i % 3]:
+            if pd.api.types.is_numeric_dtype(feats[c]):
+                lo, hi = feats[c].min(), feats[c].max()
+                if pd.api.types.is_integer_dtype(feats[c]):
+                    values[c] = st.number_input(c, int(lo), int(hi), int(feats[c].median()))
+                else:
+                    values[c] = st.number_input(
+                        c, float(lo), float(hi), float(round(feats[c].median(), 2))
+                    )
+            else:
+                values[c] = st.selectbox(c, sorted(feats[c].unique()))
+    if st.button("Predict churn risk", type="primary"):
+        row = pd.get_dummies(pd.DataFrame([values]))
+        row = row.reindex(columns=res["columns"], fill_value=0).astype(float)
+        p = float(res["models"][name].predict_proba(row)[0, 1])
+        level = "High" if p >= 0.6 else "Medium" if p >= 0.3 else "Low"
+        a, b = st.columns(2)
+        a.metric("Chance of leaving", f"{p * 100:.0f}%")
+        b.metric("Risk level", level)
+        st.progress(min(max(p, 0.0), 1.0))
+
+
+def page_regression(df):
+    st.header("Extension: predict the monthly bill")
+    st.write("A simple Linear Regression predicts `monthly_bill_egp` from `data_usage_gb`.")
+    X = df[["data_usage_gb"]]
+    y = df["monthly_bill_egp"]
+    X_tr, X_te, y_tr, y_te = train_test_split(X, y, test_size=0.2, random_state=42)
+    lr = LinearRegression().fit(X_tr, y_tr)
+    r2 = r2_score(y_te, lr.predict(X_te))
+    a, b, c = st.columns(3)
+    a.metric("Slope (EGP per GB)", f"{lr.coef_[0]:.2f}")
+    b.metric("Intercept (EGP)", f"{lr.intercept_:.2f}")
+    c.metric("R² on test data", f"{r2:.3f}")
+
+    fig, ax = plt.subplots(figsize=(7, 4.2))
+    ax.scatter(X, y, s=14, alpha=0.4, color=STAY, label="Customers")
+    xs = np.linspace(X.min().iloc[0], X.max().iloc[0], 100).reshape(-1, 1)
+    ax.plot(xs, lr.predict(pd.DataFrame(xs, columns=["data_usage_gb"])), color=LEAVE, lw=2.5, label="Regression line")
+    ax.set(title="Monthly bill vs data usage", xlabel="Data usage (GB)", ylabel="Monthly bill (EGP)")
+    ax.legend()
+    fig.tight_layout()
+    show(fig)
+    strength = "a strong" if r2 > 0.6 else "a moderate" if r2 > 0.3 else "only a weak"
+    st.write(
+        f"Each extra GB of data goes with about **{lr.coef_[0]:.2f} EGP** more on the monthly bill. "
+        f"Data usage explains {r2 * 100:.0f}% of the differences in bills, which is {strength} relationship."
     )
 
-    lin_reg = LinearRegression()
-    lin_reg.fit(X_reg_train, y_reg_train)
-    y_reg_pred = lin_reg.predict(X_reg_test)
 
-    r1, r2_col, r3 = st.columns(3)
-    r1.metric("Slope (EGP / GB)", f"{lin_reg.coef_[0]:.2f}")
-    r2_col.metric("Intercept (EGP)", f"{lin_reg.intercept_:.2f}")
-    r3.metric("Test R² Score", f"{r2_score(y_reg_test, y_reg_pred):.4f}")
+# ---------------------------------------------------------------- main
+def main():
+    st.title("Telecom customer analysis and churn prediction")
+    st.sidebar.header("Navigate")
+    page = st.sidebar.radio("Page", PAGES, label_visibility="collapsed")
+    raw, source = load_raw()
 
-    fig_reg, ax_reg = plt.subplots(figsize=(7.5, 4.5))
-    ax_reg.scatter(X_reg_test["data_usage_gb"], y_reg_test, alpha=0.35, color="steelblue", label="Actual Data")
-    x_line = np.linspace(X_reg["data_usage_gb"].min(), X_reg["data_usage_gb"].max(), 100).reshape(-1, 1)
-    ax_reg.plot(x_line, lin_reg.predict(x_line), color="crimson", linewidth=2, label="Regression Line")
-    ax_reg.set_title("Monthly Bill vs. Data Usage (Linear Regression)")
-    ax_reg.set_xlabel("Data Usage (GB)")
-    ax_reg.set_ylabel("Monthly Bill (EGP)")
-    ax_reg.legend()
-    plt.tight_layout()
-    st.pyplot(fig_reg)
-    plt.close(fig_reg)
+    if raw is None:
+        st.info("Put customers.csv next to app.py, or upload it from the sidebar.")
+        st.stop()
 
-    st.caption(
-        "The upward-sloping line shows that higher data usage corresponds to a higher monthly bill, "
-        "while points scattered around the line reflect differences in base plan tiers and voice/SMS usage."
-    )
+    missing = [c for c in REQUIRED if c not in raw.columns]
+    if missing:
+        st.error(
+            f"{source} does not look like the churn dataset. Missing columns: {', '.join(missing)}."
+        )
+        st.write("Columns found:", ", ".join(raw.columns))
+        st.stop()
+
+    clean, steps = prepare(raw)
+    depth = st.sidebar.slider("Decision tree depth", 2, 12, 5)
+    st.sidebar.caption(f"Data: {source}")
+    res = train(clean, depth)
+
+    if page == PAGES[0]:
+        page_data(raw, clean, steps)
+    elif page == PAGES[1]:
+        page_explore(clean)
+    elif page == PAGES[2]:
+        page_models(clean, res, depth)
+    elif page == PAGES[3]:
+        page_results(clean, res)
+    elif page == PAGES[4]:
+        page_predict(clean, res)
+    else:
+        page_regression(clean)
+
+
+main()
